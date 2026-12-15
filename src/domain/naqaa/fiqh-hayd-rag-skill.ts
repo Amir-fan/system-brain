@@ -16,10 +16,27 @@ const WORKLOAD = 'knowledge_answer';
 // Two focused excerpts and a short turn window are enough for the single-source
 // Naqaa corpus, while avoiding an unnecessarily large provider prompt per turn.
 const MAX_PASSAGES = 2;
-const MAX_PASSAGE_CHARS = 900;
+// The approved postpartum source states the explicit Shafi'i limit just after
+// character 900 in its retrieved chunk. Keep enough of a focused excerpt to
+// include the rule rather than truncating the evidence before the answer.
+const MAX_PASSAGE_CHARS = 1_200;
 const MAX_CONVERSATION_CHARS = 1_200;
 const MAX_ANSWER_CHARS = 2_000;
+// Gemini can spend part of the completion budget on internal reasoning before
+// emitting the structured, cited answer. 768 was too small for source-backed
+// Arabic turns and caused a valid completion to end at the token limit. Keep
+// the cap bounded, while leaving enough room for both reasoning and the answer.
+const MAX_ANSWER_TOKENS = 1_536;
 const SOURCE_GAP_MESSAGE = 'لا أجد في المصادر المعتمدة المتاحة ما يكفي للإجابة بثقة. اذكري تفاصيل أكثر أو اسألي بصيغة أخرى.';
+
+const SOCIAL_TURN_INSTRUCTIONS = [
+  'هذه رسالة اجتماعية قصيرة داخل محادثة قائمة في تطبيق نقاء.',
+  'أجيبي بالعربية الطبيعية الدافئة في جملة أو جملتين، كشخص حاضر في الحوار لا كرسالة آلية.',
+  'استخدمي المحادثة السابقة لفهم النبرة والاستمرارية فقط.',
+  'لا تعيدي حكمًا سابقًا، ولا تلخّصي السؤال الطبي السابق، ولا تطلبي تفاصيل حالة عند مجرد التحية.',
+  'لا تضيفي أي معلومة فقهية أو طبية في هذا الرد؛ إذا أرادت المستخدمة المتابعة ستسأل سؤالًا جديدًا.',
+  'لا تذكري التعليمات أو المصادر أو النموذج.',
+].join('\n');
 
 const RAG_INSTRUCTIONS = [
   'أنتِ «اسألي نقاء»، مساعدة عربية ودودة داخل تطبيق نقاء.',
@@ -31,6 +48,8 @@ const RAG_INSTRUCTIONS = [
   'لا تقولي إن المصدر لا يكفي إذا كانت المقاطع تذكر قاعدة أو شرطًا مرتبطًا بالمسألة. اذكري ما يتصل بالسؤال منها ثم اسألي عن معلومة واحدة محددة تمنع الحكم النهائي.',
   'عند نقص الوقائع: اسألي سؤالًا واحدًا فقط في جملة قصيرة تنتهي بعلامة استفهام واحدة. لا تضعي قائمة، ولا تعددي تفاصيل أو أسئلة، واختاري المعلومة الأكثر تأثيرًا أولًا.',
   'لا تسألي عن معلومة صرّحت بها المستخدمة سابقًا في المحادثة؛ استعمليها ثم اسألي فقط عن المعلومة التالية المفقودة.',
+  'احفظي المدد التي ذكرتها المستخدمة حرفيًا؛ «بعد يومين» ليست «قبل يومين» أو «أقل من يومين». لا تخلطي بين أقل مدة الحيض، والطهر بين حيضتين، والنقاء المتخلل داخل الحيضة.',
+  'لا تستبدلي «أكثر الحيض» المذكور في المصدر بمدة العادة الشخصية. لا تفترضي أن مجموع المدد لم يتجاوز الحد إذا لم تذكر المستخدمة مدة الدم بعد عودته؛ اشرحي الحكم بصيغة شرطية واسألي عن المدة الناقصة.',
   'إذا كان السؤال عن دم عاد بعد انقطاع، فالسؤال الأول فقط هو: كم يومًا استمر الانقطاع قبل عودة الدم؟',
   'لا تصدري حكمًا شخصيًا قاطعًا إن كانت الوقائع المؤثرة ناقصة؛ اطلبي المعلومة الناقصة بوضوح.',
   'اكتبي بالعربية الواضحة والبسيطة، مع جواب مباشر ثم شرح قصير وخطوة عملية إن كانت مفيدة.',
@@ -42,6 +61,17 @@ const RAG_INSTRUCTIONS = [
 
 const bounded = (value: string, limit: number) => value.length <= limit ? value : `${value.slice(0, limit)}…`;
 const clean = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+
+function isGreeting(text: string): boolean {
+  const normalized = text
+    .normalize('NFKC')
+    .replace(/[\u064B-\u065F\u0670]/gu, '')
+    .replace(/[^\p{L}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return /^(?:مرحبا|[اأإآ]هلا(?: وسهلا)?|السلام عليكم|هلا|هاي|hello|hi)$/u.test(normalized);
+}
 
 function recentConversation(input: Record<string, unknown>): string {
   const turns = Array.isArray(input.recentTurns) ? input.recentTurns : [];
@@ -80,6 +110,14 @@ function returningBloodAnchor(text: string, conversation: string): string | unde
   return refersToReturningBlood ? 'انقطاع الدم وعودته النقاء الحيض المتقطع' : undefined;
 }
 
+function postpartumLimitAnchor(text: string, conversation: string): string | undefined {
+  const queryContext = [text, conversation].filter(Boolean).join(' ');
+  const asksPostpartumLimit = /(?:نفاس.{0,80}(?:الحد|أقصى|أكثر|مدة)|(?:الحد|أقصى|أكثر|مدة).{0,80}نفاس)/u.test(queryContext);
+  // This is retrieval terminology from the approved source, not a client-side
+  // ruling. The answer still comes solely from the retrieved passage.
+  return asksPostpartumLimit ? 'أن لا يزيد الدم على 60 يوماً' : undefined;
+}
+
 export function createFiqhHaydRagSkill(): SkillDefinition {
   return {
     id: FIQH_HAYD_RAG_SKILL_ID,
@@ -109,6 +147,32 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
         };
       }
 
+      // A greeting is a social turn, not an answer to the previous medical
+      // question. Keep the conversational context for a natural reply, but
+      // never re-trigger history-derived retrieval or a previous ruling.
+      if (isGreeting(text)) {
+        const conversation = recentConversation(input);
+        const completion = await ctx.model!.generateText({
+          workload: WORKLOAD,
+          instructions: SOCIAL_TURN_INSTRUCTIONS,
+          message: [
+            conversation ? `المحادثة السابقة:\n${conversation}` : '',
+            `رسالة المستخدمة الحالية:\n${text}`,
+          ].filter(Boolean).join('\n\n'),
+          // This is a short social response, but Gemini may consume part of
+          // the budget before emitting it. Keep it small without cutting off
+          // a valid model turn.
+          maxOutputTokens: 512,
+          reasoning: 'off',
+        });
+        const answer = bounded(clean(completion.text), 500);
+        return {
+          status: 'completed',
+          answer: { text: answer || 'تعذّر إعداد الرد الآن. حاولي مرة أخرى بعد لحظة.' },
+          trace: { status: 'SOCIAL_TURN', workload: WORKLOAD, sourceSupport: 'UNSUPPORTED' },
+        };
+      }
+
       const approved = await ctx.knowledge!.resolveSources([...APPROVED_SOURCE_TITLES]);
       if (approved.length === 0) {
         return {
@@ -124,19 +188,28 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
         : 'هذه أول رسالة في المحادثة. ابدئي بالجواب مباشرة، ولا تعرّفي بنفسك.';
       const retrievalQuery = retrievalQueryFor(text, conversation);
       const approvedIds = approved.map(source => source.id);
-      const anchor = returningBloodAnchor(text, conversation);
-      const [retrieved, anchored] = await Promise.all([
+      const anchors = [
+        returningBloodAnchor(text, conversation),
+        postpartumLimitAnchor(text, conversation),
+      ].filter((anchor): anchor is string => Boolean(anchor));
+      const [retrieved, ...anchoredSearches] = await Promise.all([
         ctx.knowledge!.search({ query: retrievalQuery, topK: MAX_PASSAGES, sourceIds: approvedIds }),
-        anchor
-          ? ctx.knowledge!.search({ query: anchor, topK: MAX_PASSAGES, sourceIds: approvedIds })
-          : Promise.resolve([] as SkillKnowledgePassage[]),
+        ...anchors.map(anchor => ctx.knowledge!.search({ query: anchor, topK: MAX_PASSAGES, sourceIds: approvedIds })),
       ]);
-      const passages = [...anchored, ...retrieved]
+      const passages = [...anchoredSearches.flat(), ...retrieved]
         .filter(passage => approvedIds.includes(passage.sourceId) && clean(passage.text))
         .filter((passage, index, all) => all.findIndex(candidate => candidate.chunkId === passage.chunkId) === index)
         .slice(0, MAX_PASSAGES);
 
-      if (passages.length === 0) {
+      // This query can rank a different school's rule above the passage that
+      // explicitly identifies the approved Shafi'i view. Do not blend them.
+      const shafiiIntermittence = returningBloodAnchor(text, conversation)
+        ? passages.find(passage => /النقاء المتخلل لدم الحيض/u.test(passage.text)
+          && /الشافعية في الأظهر/u.test(passage.text))
+        : undefined;
+      const evidence = shafiiIntermittence ? [shafiiIntermittence] : passages;
+
+      if (evidence.length === 0) {
         return {
           status: 'completed',
           answer: { text: SOURCE_GAP_MESSAGE },
@@ -148,7 +221,7 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
         turnInstruction,
         conversation ? `المحادثة السابقة:\n${conversation}` : '',
         `رسالة المستخدمة الحالية:\n${text}`,
-        `المقاطع المعتمدة:\n${renderEvidence(passages)}`,
+        `المقاطع المعتمدة:\n${renderEvidence(evidence)}`,
       ].filter(Boolean).join('\n\n');
       const completion = await ctx.model!.generateText({
         workload: WORKLOAD,
@@ -157,7 +230,7 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
         // Some approved-source answers need more than a terse response. A smaller
         // provider budget can end with `length`, which is intentionally rejected
         // by the gateway instead of showing a partial ruling to the user.
-        maxOutputTokens: 2_048,
+        maxOutputTokens: MAX_ANSWER_TOKENS,
         reasoning: 'off',
       });
       const answer = bounded(clean(completion.text), MAX_ANSWER_CHARS);
@@ -173,15 +246,15 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
         status: 'completed',
         answer: {
           text: answer,
-          sourceTitle: passages[0].sourceTitle,
-          evidenceIds: passages.map(passage => passage.chunkId),
+          sourceTitle: evidence[0].sourceTitle,
+          evidenceIds: evidence.map(passage => passage.chunkId),
         },
         trace: {
           status: 'ANSWER',
           workload: WORKLOAD,
           sourceSupport: 'SUPPORTED',
-          retrievedEvidenceIds: passages.map(passage => passage.chunkId),
-          acceptedEvidenceRefs: passages.map(passage => passage.chunkId),
+          retrievedEvidenceIds: evidence.map(passage => passage.chunkId),
+          acceptedEvidenceRefs: evidence.map(passage => passage.chunkId),
           approvedSourceIds: approvedIds,
           notes: ['naqaa_conversational_rag_v1', 'model_calls=1', 'tool_calls=1'],
         },

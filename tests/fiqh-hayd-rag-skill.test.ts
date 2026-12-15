@@ -11,7 +11,7 @@ const passage = (sourceId = APPROVED_SOURCE_ID): SkillKnowledgePassage => ({
 });
 
 function context(opts: { response?: string; passages?: SkillKnowledgePassage[] } = {}) {
-  const seen: { query?: string; sourceIds?: string[]; topK?: number; message?: string; instructions?: string; maxOutputTokens?: number } = {};
+  const seen: { query?: string; queries: string[]; sourceIds?: string[]; topK?: number; message?: string; instructions?: string; maxOutputTokens?: number } = { queries: [] };
   return {
     seen,
     value: {
@@ -24,6 +24,7 @@ function context(opts: { response?: string; passages?: SkillKnowledgePassage[] }
         async resolveSources() { return [{ id: APPROVED_SOURCE_ID, title: APPROVED_SOURCE_TITLES[0] }]; },
         async search(input: { query: string; sourceIds?: string[]; topK?: number }) {
           seen.query = input.query;
+          seen.queries.push(input.query);
           seen.sourceIds = input.sourceIds;
           seen.topK = input.topK;
           return opts.passages ?? [passage()];
@@ -56,10 +57,11 @@ test('conversational RAG sends only approved-source evidence to one natural-lang
   assert.match(seen.instructions ?? '', /المذهب الشافعي/);
   assert.match(seen.instructions ?? '', /سؤالًا واحدًا فقط/);
   assert.match(seen.instructions ?? '', /لا تسألي عن معلومة صرّحت بها المستخدمة سابقًا/);
+  assert.match(seen.instructions ?? '', /لا تستبدلي «أكثر الحيض»/);
   assert.match(seen.instructions ?? '', /لا تعيدي التحية أو التعريف بنفسك/);
   assert.match(seen.instructions ?? '', /كم يومًا استمر الانقطاع قبل عودة الدم/);
   assert.match(seen.message ?? '', /هذه متابعة داخل محادثة قائمة/);
-  assert.equal(seen.maxOutputTokens, 2_048);
+  assert.equal(seen.maxOutputTokens, 1_536);
   assert.equal(result.answer.text, 'هو فترة انقطاع الدم بين حيضة وأخرى.');
   assert.deepEqual(result.answer.evidenceIds, ['chunk-1']);
   assert.equal(result.trace.sourceSupport, 'SUPPORTED');
@@ -99,4 +101,56 @@ test('conversational RAG expands natural wording for blood returning after dryne
   await createFiqhHaydRagSkill().execute(value);
 
   assert.match(seen.query ?? '', /انقطاع الدم وعودته النقاء الحيض المتقطع/);
+});
+
+test('returning-blood answer excludes a conflicting other-school excerpt when the approved Shafi’i passage is present', async () => {
+  const otherSchool = { ...passage(), chunkId: 'other-school', text: 'إذا كان النقاء أقل من يوم فلا يكون طهرًا.' };
+  const shafii = {
+    ...passage(), chunkId: 'shafii',
+    text: 'النقاء المتخلل لدم الحيض إذا لم يجاوز مع الدم أكثر الحيض فهو حيض، بشرط ألا يقل مجموع الدماء عن أقل الحيض، وهو ما ذهب إليه الشافعية في الأظهر.',
+  };
+  const { value, seen } = context({ passages: [otherSchool, shafii] });
+  value.input = { text: 'رأيت جفافًا تامًا ثم عاد الدم بعد يومين، ما الحكم؟' };
+
+  const result = await createFiqhHaydRagSkill().execute(value) as Record<string, any>;
+
+  assert.match(seen.message ?? '', /الشافعية في الأظهر/);
+  assert.doesNotMatch(seen.message ?? '', /إذا كان النقاء أقل من يوم/);
+  assert.deepEqual(result.answer.evidenceIds, ['shafii']);
+});
+
+test('a greeting after a pending case question does not re-run the old ruling', async () => {
+  const { value, seen } = context({ response: 'أهلًا بكِ، أنا هنا معكِ. خذي راحتكِ واسأليني ما تريدين.' });
+  value.input = {
+    text: 'مرحبا',
+    recentTurns: [
+      { role: 'user', text: 'رأيت جفافًا تامًا ثم عاد الدم بعد يومين، ما الحكم؟' },
+      { role: 'assistant', text: 'كم يومًا استمر الانقطاع قبل عودة الدم؟' },
+    ],
+  };
+
+  const result = await createFiqhHaydRagSkill().execute(value) as Record<string, any>;
+
+  assert.equal(result.answer.text, 'أهلًا بكِ، أنا هنا معكِ. خذي راحتكِ واسأليني ما تريدين.');
+  assert.deepEqual(seen.queries, [], 'a greeting must not retrieve old case evidence');
+  assert.match(seen.message ?? '', /رأيت جفافًا تامًا/, 'the social reply retains the conversation context');
+  assert.match(seen.instructions ?? '', /اجتماعية قصيرة/, 'the model receives the social-turn boundary');
+  assert.equal(seen.maxOutputTokens, 512);
+});
+
+test('conversational RAG anchors a direct Shafi’i postpartum-limit question to the exact approved rule', async () => {
+  const { value, seen } = context({ passages: [{
+    ...passage(),
+    text: `${'مقدمة مرجعية '.repeat(85)}أن لا يزيد الدم على 60 يوماً.`,
+  }] });
+  value.input = { text: 'ما هو الحد الأقصى لأيام النفاس؟' };
+
+  await createFiqhHaydRagSkill().execute(value);
+
+  assert.ok(
+    seen.queries.some(query => /أن لا يزيد الدم على 60 يوماً/.test(query)),
+    'the source search must include the exact Shafi’i postpartum-limit anchor',
+  );
+  assert.match(seen.message ?? '', /أن لا يزيد الدم على 60 يوماً/,
+    'the explicit limit must survive evidence truncation and reach the model');
 });
