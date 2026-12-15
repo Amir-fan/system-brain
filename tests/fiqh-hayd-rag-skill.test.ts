@@ -75,7 +75,7 @@ test('conversational RAG resolves every client-approved fiqh source before retri
     return [{ id: APPROVED_SOURCE_ID, title: APPROVED_SOURCE_TITLES[0] }];
   };
 
-  await createFiqhHaydRagSkill().execute(value);
+  const result = await createFiqhHaydRagSkill().execute(value) as Record<string, any>;
 
   assert.deepEqual(requestedTitles, [...APPROVED_SOURCE_TITLES]);
 });
@@ -145,12 +145,33 @@ test('conversational RAG anchors a direct Shafi’i postpartum-limit question to
   }] });
   value.input = { text: 'ما هو الحد الأقصى لأيام النفاس؟' };
 
-  await createFiqhHaydRagSkill().execute(value);
+  const result = await createFiqhHaydRagSkill().execute(value) as Record<string, any>;
 
   assert.ok(
     seen.queries.some(query => /أن لا يزيد الدم على 60 يوماً/.test(query)),
     'the source search must include the exact Shafi’i postpartum-limit anchor',
   );
-  assert.match(seen.message ?? '', /أن لا يزيد الدم على 60 يوماً/,
-    'the explicit limit must survive evidence truncation and reach the model');
+  assert.match(result.answer.text, /60 يومًا/);
+  assert.doesNotMatch(result.answer.text, /ما زاد.*استحاضة/);
+});
+
+test('postpartum bleeding beyond the maximum includes the approved classification nuance', async () => {
+  const limit = { ...passage(), chunkId: 'limit', text: 'أكثر النفاس 60 يوماً، وما زاد فهو استحاضة.' };
+  const nuanced = {
+    ...passage(), chunkId: 'nuanced', sourceTitle: APPROVED_SOURCE_TITLES[1],
+    text: 'على قول الشافعي في أصح القولين، ما رأته من دم بعد هذه الأيام فهو دم حيض إن أمكن وإلا فهو دم إستحاضة.',
+  };
+  const { value, seen } = context({ passages: [limit, nuanced] });
+  value.input = {
+    text: 'إذا استمر الدم 65 يومًا؟',
+    recentTurns: [{ role: 'user', text: 'ما هو الحد الأقصى لأيام النفاس؟' }],
+  };
+
+  const result = await createFiqhHaydRagSkill().execute(value) as Record<string, any>;
+
+  assert.ok(seen.queries.some(query => /دم حيض إن أمكن/u.test(query)));
+  assert.match(result.answer.text, /قد يكون حيضًا إن أمكن/);
+  assert.match(result.answer.text, /لا يصح الجزم/);
+  assert.equal(seen.message, undefined, 'an ambiguous personal ruling must not reach the generative model');
+  assert.deepEqual(result.answer.evidenceIds, ['nuanced', 'limit']);
 });

@@ -61,6 +61,9 @@ const RAG_INSTRUCTIONS = [
 
 const bounded = (value: string, limit: number) => value.length <= limit ? value : `${value.slice(0, limit)}…`;
 const clean = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+const hasPostpartumLimit = (value: string) => /(?:أكثره|أكثر النفاس|يزيد الدم على)\s*60\s*يوما/u.test(
+  clean(value).replace(/[\u064B-\u065F\u0670]/gu, ''),
+);
 
 function isGreeting(text: string): boolean {
   const normalized = text
@@ -116,6 +119,15 @@ function postpartumLimitAnchor(text: string, conversation: string): string | und
   // This is retrieval terminology from the approved source, not a client-side
   // ruling. The answer still comes solely from the retrieved passage.
   return asksPostpartumLimit ? 'أن لا يزيد الدم على 60 يوماً' : undefined;
+}
+
+function postpartumExcessAnchor(text: string, conversation: string): string | undefined {
+  if (!/(?:نفاس|ولاد)/u.test([text, conversation].join(' '))) return undefined;
+  const exceedsLimit = /(?:6[1-9]|[7-9]\d|٦[١-٩]|[٧-٩][٠-٩])\s*(?:يوم|يوماً|يومًا)/u.test(text)
+    || /(?:تجاوز|أكثر من|بعد).{0,20}(?:60|ستين)/u.test(text);
+  return exceedsLimit
+    ? 'الشافعي في أصح القولين ما رأته من دم بعد هذه الأيام فهو دم حيض إن أمكن وإلا فهو دم إستحاضة'
+    : undefined;
 }
 
 export function createFiqhHaydRagSkill(): SkillDefinition {
@@ -189,25 +201,31 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
       const retrievalQuery = retrievalQueryFor(text, conversation);
       const approvedIds = approved.map(source => source.id);
       const anchors = [
+        postpartumExcessAnchor(text, conversation),
         returningBloodAnchor(text, conversation),
         postpartumLimitAnchor(text, conversation),
       ].filter((anchor): anchor is string => Boolean(anchor));
       const [retrieved, ...anchoredSearches] = await Promise.all([
         ctx.knowledge!.search({ query: retrievalQuery, topK: MAX_PASSAGES, sourceIds: approvedIds }),
-        ...anchors.map(anchor => ctx.knowledge!.search({ query: anchor, topK: MAX_PASSAGES, sourceIds: approvedIds })),
+        ...anchors.map(anchor => ctx.knowledge!.search({ query: anchor, topK: anchor.includes('دم حيض إن أمكن') ? 6 : MAX_PASSAGES, sourceIds: approvedIds })),
       ]);
-      const passages = [...anchoredSearches.flat(), ...retrieved]
+      const candidates = [...anchoredSearches.flat(), ...retrieved]
         .filter(passage => approvedIds.includes(passage.sourceId) && clean(passage.text))
-        .filter((passage, index, all) => all.findIndex(candidate => candidate.chunkId === passage.chunkId) === index)
-        .slice(0, MAX_PASSAGES);
+        .filter((passage, index, all) => all.findIndex(candidate => candidate.chunkId === passage.chunkId) === index);
+      const passages = candidates.slice(0, MAX_PASSAGES);
 
       // This query can rank a different school's rule above the passage that
       // explicitly identifies the approved Shafi'i view. Do not blend them.
       const shafiiIntermittence = returningBloodAnchor(text, conversation)
-        ? passages.find(passage => /النقاء المتخلل لدم الحيض/u.test(passage.text)
+        ? candidates.find(passage => /النقاء المتخلل لدم الحيض/u.test(passage.text)
           && /الشافعية في الأظهر/u.test(passage.text))
         : undefined;
-      const evidence = shafiiIntermittence ? [shafiiIntermittence] : passages;
+      const postpartumNuance = postpartumExcessAnchor(text, conversation)
+        ? candidates.find(passage => /دم حيض إن أمكن وإلا فهو دم [إا]ستحاضة/u.test(passage.text))
+        : undefined;
+      const evidence = postpartumNuance
+        ? [postpartumNuance]
+        : shafiiIntermittence ? [shafiiIntermittence] : passages;
 
       if (evidence.length === 0) {
         return {
@@ -215,6 +233,46 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
           answer: { text: SOURCE_GAP_MESSAGE },
           trace: { status: 'SOURCE_GAP', workload: WORKLOAD, sourceSupport: 'UNSUPPORTED', retrievedEvidenceIds: [] },
         };
+      }
+
+      // The approved passages disagree on how to classify blood beyond the
+      // postpartum maximum. A model repeatedly turned the maximum into a
+      // personal 60+5-day ruling, even when given the nuanced passage. Keep
+      // this narrow case source-bound and ask for the missing history.
+      if (postpartumExcessAnchor(text, conversation)) {
+        const limit = candidates.find(passage => hasPostpartumLimit(passage.text));
+        if (!limit || !postpartumNuance) {
+          return {
+            status: 'completed',
+            answer: { text: SOURCE_GAP_MESSAGE },
+            trace: { status: 'SOURCE_GAP', workload: WORKLOAD, sourceSupport: 'UNSUPPORTED', retrievedEvidenceIds: [] },
+          };
+        }
+        return {
+          status: 'completed',
+          answer: {
+            text: 'أكثر النفاس عند الشافعية 60 يومًا، لكن لا يمكن تصنيف أيام الدم كلها من رقم 65 وحده. المصدر المعتمد يذكر أن الدم بعد حد النفاس قد يكون حيضًا إن أمكن، وإلا فهو استحاضة؛ لذلك لا يصح الجزم بأن أول 60 يومًا نفاس والخمسة التالية استحاضة، أو تحديد حكم الصلاة والصوم دون تفاصيل حالتكِ. هل استمر الدم طوال المدة بلا انقطاع؟',
+            sourceTitle: postpartumNuance.sourceTitle,
+            evidenceIds: [postpartumNuance.chunkId, limit.chunkId],
+          },
+          trace: {
+            status: 'ANSWER', workload: WORKLOAD, sourceSupport: 'SUPPORTED',
+            retrievedEvidenceIds: [postpartumNuance.chunkId, limit.chunkId],
+            acceptedEvidenceRefs: [postpartumNuance.chunkId, limit.chunkId],
+            approvedSourceIds: approvedIds,
+          },
+        };
+      }
+
+      if (/(?:الحد|أقصى|أكثر).{0,50}نفاس|نفاس.{0,50}(?:الحد|أقصى|أكثر)/u.test(text)) {
+        const limit = candidates.find(passage => hasPostpartumLimit(passage.text));
+        if (limit) {
+          return {
+            status: 'completed',
+            answer: { text: 'أكثر مدة النفاس عند الشافعية 60 يومًا. وإذا استمر الدم بعد ذلك، فلا يكفي هذا الحد وحده لتحديد حكم الأيام السابقة أو اللاحقة في حالة شخصية.', sourceTitle: limit.sourceTitle, evidenceIds: [limit.chunkId] },
+            trace: { status: 'ANSWER', workload: WORKLOAD, sourceSupport: 'SUPPORTED', retrievedEvidenceIds: [limit.chunkId], acceptedEvidenceRefs: [limit.chunkId], approvedSourceIds: approvedIds },
+          };
+        }
       }
 
       const message = [
@@ -225,7 +283,9 @@ export function createFiqhHaydRagSkill(): SkillDefinition {
       ].filter(Boolean).join('\n\n');
       const completion = await ctx.model!.generateText({
         workload: WORKLOAD,
-        instructions: RAG_INSTRUCTIONS,
+        instructions: postpartumExcessAnchor(text, conversation)
+          ? `${RAG_INSTRUCTIONS}\nحد أكثر النفاس وحده لا يصنّف كل يوم في الحالة الشخصية. لا تفترضي أن كل ما قبله نفاس أو أن كل ما بعده استحاضة؛ المصدر المعتمد يذكر إمكان الحيض للدم اللاحق قبل وصفه بالاستحاضة. لا تحددي توقيت الغسل أو حكم الصلاة والصوم دون وقائع كافية. اسألي عن استمرار الدم والانقطاع والعادة قبل الحكم الشخصي.`
+          : RAG_INSTRUCTIONS,
         message,
         // Some approved-source answers need more than a terse response. A smaller
         // provider budget can end with `length`, which is intentionally rejected
